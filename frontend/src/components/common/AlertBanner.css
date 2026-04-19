@@ -1,0 +1,37 @@
+.alert-banner {
+  padding: 1rem 1.5rem;
+  border-radius: 8px;
+  margin-bottom: 1.5rem;
+  animation: fadeInDown 0.5s ease;
+}
+
+.alert-content {
+  display: flex;
+  align-items: flex-start;
+  gap: 1rem;
+}
+
+.alert-text h4 {
+  margin: 0 0 0.5rem 0;
+  font-weight: 600;
+}
+
+.alert-items {
+  margin: 0;
+  padding-left: 1.5rem;
+  font-size: 0.85rem;
+}
+
+.alert-warning {
+  background: rgba(245, 158, 11, 0.15);
+  border-left: 4px solid var(--accent-warning);
+}
+
+.alert-warning .alert-icon {
+  color: var(--accent-warning);
+}
+
+@keyframes fadeInDown {
+  from { opacity: 0; transform: translateY(-10px); }
+  to { opacity: 1; transform: translateY(0); }
+}

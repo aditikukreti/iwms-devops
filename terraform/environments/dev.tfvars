@@ -1,0 +1,10 @@
+environment         = "dev"
+aws_region          = "us-east-1"
+vpc_cidr            = "10.1.0.0/16"
+node_instance_types = ["t3.small"]
+node_min            = 1
+node_max            = 3
+node_desired        = 2
+db_instance_class   = "db.t3.micro"
+db_storage_gb       = 20
+enable_waf          = false

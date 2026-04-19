@@ -1,0 +1,13 @@
+---
+# Run all playbooks in order: ansible-playbook playbooks/site.yml
+- name: Apply common hardening to all hosts
+  import_playbook: common-hardening.yml
+
+- name: Setup Jenkins CI/CD server
+  import_playbook: setup-jenkins.yml
+
+- name: Configure EKS tooling on Jenkins
+  import_playbook: configure-eks.yml
+
+- name: Deploy monitoring stack
+  import_playbook: setup-monitoring.yml

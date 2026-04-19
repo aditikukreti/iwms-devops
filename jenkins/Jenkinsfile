@@ -1,0 +1,638 @@
+@Library('iwms-shared-library') _
+
+pipeline {
+    agent {
+        kubernetes {
+            yaml """
+apiVersion: v1
+kind: Pod
+spec:
+  serviceAccountName: jenkins-agent
+  containers:
+    - name: maven
+      image: maven:3.9-eclipse-temurin-17
+      command: [cat]
+      tty: true
+      resources:
+        requests: { memory: "1Gi", cpu: "500m" }
+        limits:   { memory: "2Gi", cpu: "1000m" }
+    - name: node
+      image: node:20-alpine
+      command: [cat]
+      tty: true
+    - name: docker
+      image: docker:25-dind
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - name: docker-sock
+          mountPath: /var/run/docker.sock
+    - name: trivy
+      image: aquasec/trivy:latest
+      command: [cat]
+      tty: true
+    - name: kubectl
+      image: bitnami/kubectl:1.29
+      command: [cat]
+      tty: true
+    - name: ansible
+      image: cytopia/ansible:latest-tools
+      command: [cat]
+      tty: true
+  volumes:
+    - name: docker-sock
+      hostPath:
+        path: /var/run/docker.sock
+"""
+        }
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 60, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        ansiColor('xterm')
+        timestamps()
+    }
+
+    environment {
+        // AWS & Registry
+        AWS_REGION       = 'us-east-1'
+        AWS_ACCOUNT_ID   = credentials('aws-account-id')
+        ECR_REGISTRY     = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        BACKEND_IMAGE    = "${ECR_REGISTRY}/iwms-backend"
+        FRONTEND_IMAGE   = "${ECR_REGISTRY}/iwms-frontend"
+
+        // Kubernetes
+        EKS_CLUSTER_NAME = 'iwms-cluster-prod'
+        KUBE_NAMESPACE   = 'iwms'
+
+        // SonarQube
+        SONAR_HOST_URL   = 'https://sonar.yourdomain.com'
+        SONAR_TOKEN      = credentials('sonarqube-token')
+
+        // Slack
+        SLACK_CHANNEL    = '#deployments'
+        SLACK_CREDENTIAL = 'slack-webhook'
+
+        // Build metadata
+        GIT_COMMIT_SHORT = sh(script: 'git rev-parse --short HEAD 2>/dev/null || echo unknown',
+                              returnStdout: true, label: '').trim()
+        IMAGE_TAG        = "${env.BUILD_NUMBER}-${GIT_COMMIT_SHORT}"
+        DEPLOY_ENV       = "${env.BRANCH_NAME == 'main' ? 'prod' : 'staging'}"
+    }
+
+    stages {
+
+        // ── Stage 1: Checkout ──────────────────────────────────────────
+        stage('📥 Checkout & Setup') {
+            steps {
+                checkout scm
+                script {
+                    currentBuild.displayName = "#${BUILD_NUMBER} · ${IMAGE_TAG}"
+                    currentBuild.description = "Branch: ${BRANCH_NAME} | Env: ${DEPLOY_ENV}"
+                }
+                sh '''
+                    echo "=== Build Info ==="
+                    echo "Branch:    ${BRANCH_NAME}"
+                    echo "Commit:    ${GIT_COMMIT_SHORT}"
+                    echo "Image Tag: ${IMAGE_TAG}"
+                    echo "Deploy To: ${DEPLOY_ENV}"
+                    git log --oneline -5
+                '''
+            }
+        }
+
+        // ── Stage 2: Parallel Tests ────────────────────────────────────
+        stage('🧪 Test') {
+            parallel {
+
+                stage('Backend Unit Tests') {
+                    steps {
+                        container('maven') {
+                            dir('backend') {
+                                sh '''
+                                    mvn test \
+                                        jacoco:report \
+                                        -Dspring.profiles.active=test \
+                                        -Dmaven.test.failure.ignore=false \
+                                        --batch-mode \
+                                        --no-transfer-progress
+                                '''
+                            }
+                        }
+                    }
+                    post {
+                        always {
+                            junit allowEmptyResults: true,
+                                  testResults: 'backend/target/surefire-reports/*.xml'
+                            jacoco(
+                                execPattern: 'backend/target/jacoco.exec',
+                                classPattern: 'backend/target/classes',
+                                sourcePattern: 'backend/src/main/java',
+                                minimumInstructionCoverage: '70',
+                                minimumBranchCoverage: '60'
+                            )
+                        }
+                    }
+                }
+
+                stage('Backend Integration Tests') {
+                    steps {
+                        container('maven') {
+                            dir('backend') {
+                                sh '''
+                                    mvn verify \
+                                        -Pintegration-tests \
+                                        -DskipUnitTests=true \
+                                        --batch-mode \
+                                        --no-transfer-progress
+                                '''
+                            }
+                        }
+                    }
+                    post {
+                        always {
+                            junit allowEmptyResults: true,
+                                  testResults: 'backend/target/failsafe-reports/*.xml'
+                        }
+                    }
+                }
+
+                stage('Frontend Tests') {
+                    steps {
+                        container('node') {
+                            dir('frontend') {
+                                sh '''
+                                    npm ci --prefer-offline
+                                    npm run lint
+                                    npm test -- \
+                                        --coverage \
+                                        --watchAll=false \
+                                        --ci \
+                                        --coverageThreshold='{"global":{"lines":70}}'
+                                '''
+                            }
+                        }
+                    }
+                    post {
+                        always {
+                            publishHTML(target: [
+                                allowMissing: true,
+                                reportDir: 'frontend/coverage/lcov-report',
+                                reportFiles: 'index.html',
+                                reportName: 'Frontend Coverage Report'
+                            ])
+                        }
+                    }
+                }
+
+            } // end parallel
+        }
+
+        // ── Stage 3: SonarQube Analysis ───────────────────────────────
+        stage('🔬 SonarQube Analysis') {
+            steps {
+                container('maven') {
+                    withSonarQubeEnv('SonarQube') {
+                        dir('backend') {
+                            sh '''
+                                mvn sonar:sonar \
+                                    -Dsonar.projectKey=iwms-backend \
+                                    -Dsonar.projectName="IWMS Backend" \
+                                    -Dsonar.projectVersion=${IMAGE_TAG} \
+                                    -Dsonar.host.url=${SONAR_HOST_URL} \
+                                    -Dsonar.token=${SONAR_TOKEN} \
+                                    -Dsonar.java.coveragePlugin=jacoco \
+                                    -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml \
+                                    -Dsonar.exclusions="**/config/**,**/dto/**,**/exception/**" \
+                                    --batch-mode \
+                                    --no-transfer-progress
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 4: SonarQube Quality Gate ───────────────────────────
+        stage('🚦 Quality Gate') {
+            steps {
+                timeout(time: 10, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        // ── Stage 5: Security Scanning ────────────────────────────────
+        stage('🔐 Security Scan') {
+            parallel {
+
+                stage('Trivy — Filesystem') {
+                    steps {
+                        container('trivy') {
+                            sh '''
+                                trivy fs \
+                                    --severity HIGH,CRITICAL \
+                                    --exit-code 0 \
+                                    --format template \
+                                    --template "@/contrib/html.tpl" \
+                                    --output trivy-backend-report.html \
+                                    ./backend/
+
+                                trivy fs \
+                                    --severity HIGH,CRITICAL \
+                                    --exit-code 0 \
+                                    --format template \
+                                    --template "@/contrib/html.tpl" \
+                                    --output trivy-frontend-report.html \
+                                    ./frontend/
+
+                                # Fail on CRITICAL in main branch
+                                if [ "${BRANCH_NAME}" = "main" ]; then
+                                    trivy fs --severity CRITICAL --exit-code 1 ./backend/
+                                fi
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            publishHTML(target: [
+                                reportDir: '.',
+                                reportFiles: 'trivy-backend-report.html,trivy-frontend-report.html',
+                                reportName: 'Trivy Security Reports'
+                            ])
+                        }
+                    }
+                }
+
+                stage('OWASP Dependency Check') {
+                    steps {
+                        container('maven') {
+                            dir('backend') {
+                                sh '''
+                                    mvn org.owasp:dependency-check-maven:check \
+                                        -DfailBuildOnCVSS=9 \
+                                        -DsuppressionsLocation=../jenkins/owasp-suppressions.xml \
+                                        --no-transfer-progress
+                                '''
+                            }
+                        }
+                    }
+                    post {
+                        always {
+                            dependencyCheckPublisher pattern: 'backend/target/dependency-check-report.xml'
+                        }
+                    }
+                }
+
+            } // end parallel
+        }
+
+        // ── Stage 6: Terraform Drift Check ────────────────────────────
+        stage('🌍 Terraform Plan (Drift Check)') {
+            when {
+                anyOf { branch 'main'; branch 'develop' }
+            }
+            steps {
+                container('ansible') { // ansible image includes terraform
+                    withCredentials([[
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-credentials',
+                        accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                        secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                    ]]) {
+                        dir('terraform') {
+                            sh '''
+                                terraform init \
+                                    -backend-config="key=${DEPLOY_ENV}/terraform.tfstate" \
+                                    -no-color \
+                                    -input=false
+
+                                terraform validate
+
+                                # Plan — detects infra drift, fails build if unexpected changes
+                                terraform plan \
+                                    -var-file="environments/${DEPLOY_ENV}.tfvars" \
+                                    -var="db_password=${DB_PASSWORD}" \
+                                    -detailed-exitcode \
+                                    -no-color \
+                                    -input=false \
+                                    -out=tfplan.out | tee terraform-plan.txt
+
+                                EXIT_CODE=${PIPESTATUS[0]}
+                                # exit 0 = no changes, exit 2 = changes, exit 1 = error
+                                if [ $EXIT_CODE -eq 1 ]; then
+                                    echo "❌ Terraform plan failed — aborting pipeline"
+                                    exit 1
+                                elif [ $EXIT_CODE -eq 2 ]; then
+                                    echo "⚠️  Infrastructure drift detected. Review plan above."
+                                fi
+                            '''
+                        }
+                    }
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'terraform/terraform-plan.txt', allowEmptyArchive: true
+                }
+            }
+        }
+
+        // ── Stage 7: Build Docker Images ──────────────────────────────
+        stage('🐳 Build Docker Images') {
+            steps {
+                container('docker') {
+                    withCredentials([[
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-credentials',
+                        accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                        secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                    ]]) {
+                        sh '''
+                            # Authenticate to ECR
+                            aws ecr get-login-password --region ${AWS_REGION} | \
+                                docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+                            # Build backend (multi-stage — see Dockerfile)
+                            docker build \
+                                --target runtime \
+                                --cache-from ${BACKEND_IMAGE}:latest \
+                                --build-arg BUILDKIT_INLINE_CACHE=1 \
+                                --label "build.number=${BUILD_NUMBER}" \
+                                --label "git.commit=${GIT_COMMIT}" \
+                                --label "git.branch=${BRANCH_NAME}" \
+                                -t ${BACKEND_IMAGE}:${IMAGE_TAG} \
+                                -t ${BACKEND_IMAGE}:${BRANCH_NAME} \
+                                -t ${BACKEND_IMAGE}:latest \
+                                ./backend/
+
+                            # Build frontend
+                            docker build \
+                                --cache-from ${FRONTEND_IMAGE}:latest \
+                                --build-arg BUILDKIT_INLINE_CACHE=1 \
+                                --build-arg REACT_APP_API_URL=https://api.yourdomain.com \
+                                --build-arg REACT_APP_ENV=${DEPLOY_ENV} \
+                                --label "build.number=${BUILD_NUMBER}" \
+                                -t ${FRONTEND_IMAGE}:${IMAGE_TAG} \
+                                -t ${FRONTEND_IMAGE}:${BRANCH_NAME} \
+                                -t ${FRONTEND_IMAGE}:latest \
+                                ./frontend/
+                        '''
+                    }
+                }
+            }
+        }
+
+        // ── Stage 8: Trivy Image Scan ──────────────────────────────────
+        stage('🛡️ Image Vulnerability Scan') {
+            steps {
+                container('trivy') {
+                    sh '''
+                        # Scan built images before pushing
+                        trivy image \
+                            --severity HIGH,CRITICAL \
+                            --exit-code 0 \
+                            --format table \
+                            ${BACKEND_IMAGE}:${IMAGE_TAG}
+
+                        trivy image \
+                            --severity HIGH,CRITICAL \
+                            --exit-code 0 \
+                            --format table \
+                            ${FRONTEND_IMAGE}:${IMAGE_TAG}
+
+                        # Generate SBOM (Software Bill of Materials)
+                        trivy image \
+                            --format cyclonedx \
+                            --output backend-sbom.json \
+                            ${BACKEND_IMAGE}:${IMAGE_TAG}
+                    '''
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'backend-sbom.json', allowEmptyArchive: true
+                }
+            }
+        }
+
+        // ── Stage 9: Push to ECR ───────────────────────────────────────
+        stage('📤 Push to ECR') {
+            steps {
+                container('docker') {
+                    withCredentials([[
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-credentials',
+                        accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                        secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                    ]]) {
+                        sh '''
+                            aws ecr get-login-password --region ${AWS_REGION} | \
+                                docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+                            docker push ${BACKEND_IMAGE}:${IMAGE_TAG}
+                            docker push ${BACKEND_IMAGE}:${BRANCH_NAME}
+                            docker push ${BACKEND_IMAGE}:latest
+
+                            docker push ${FRONTEND_IMAGE}:${IMAGE_TAG}
+                            docker push ${FRONTEND_IMAGE}:${BRANCH_NAME}
+                            docker push ${FRONTEND_IMAGE}:latest
+
+                            echo "✅ Pushed images:"
+                            echo "  ${BACKEND_IMAGE}:${IMAGE_TAG}"
+                            echo "  ${FRONTEND_IMAGE}:${IMAGE_TAG}"
+                        '''
+                    }
+                }
+            }
+        }
+
+        // ── Stage 10: Deploy via Ansible ───────────────────────────────
+        stage('🚀 Deploy') {
+            when {
+                anyOf { branch 'main'; branch 'develop' }
+            }
+            steps {
+                container('ansible') {
+                    withCredentials([
+                        sshUserPrivateKey(credentialsId: 'ansible-ssh-key',
+                                          keyFileVariable: 'SSH_KEY'),
+                        string(credentialsId: 'ansible-vault-pass',
+                               variable: 'VAULT_PASS'),
+                        [
+                            $class: 'AmazonWebServicesCredentialsBinding',
+                            credentialsId: 'aws-credentials',
+                            accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                            secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                        ]
+                    ]) {
+                        dir('ansible') {
+                            sh '''
+                                # Write vault password to temp file
+                                echo "$VAULT_PASS" > /tmp/.vault-pass
+                                chmod 600 /tmp/.vault-pass
+
+                                # Write SSH key
+                                echo "$SSH_KEY" > /tmp/ansible.pem
+                                chmod 600 /tmp/ansible.pem
+
+                                # Run the rolling deploy playbook
+                                ansible-playbook playbooks/deploy-app.yml \
+                                    --vault-password-file /tmp/.vault-pass \
+                                    --private-key /tmp/ansible.pem \
+                                    -e "backend_image=${BACKEND_IMAGE}:${IMAGE_TAG}" \
+                                    -e "frontend_image=${FRONTEND_IMAGE}:${IMAGE_TAG}" \
+                                    -e "deploy_env=${DEPLOY_ENV}" \
+                                    -e "build_number=${BUILD_NUMBER}" \
+                                    -e "image_tag=${IMAGE_TAG}" \
+                                    -v
+
+                                # Cleanup
+                                rm -f /tmp/.vault-pass /tmp/ansible.pem
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 11: Smoke Tests ──────────────────────────────────────
+        stage('✅ Smoke & Integration Tests') {
+            when {
+                anyOf { branch 'main'; branch 'develop' }
+            }
+            steps {
+                container('kubectl') {
+                    withCredentials([[
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-credentials',
+                        accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                        secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                    ]]) {
+                        sh '''
+                            aws eks update-kubeconfig \
+                                --region ${AWS_REGION} \
+                                --name ${EKS_CLUSTER_NAME}
+
+                            # Wait for both deployments to fully stabilize
+                            kubectl rollout status deployment/iwms-backend \
+                                -n ${KUBE_NAMESPACE} --timeout=300s
+
+                            kubectl rollout status deployment/iwms-frontend \
+                                -n ${KUBE_NAMESPACE} --timeout=300s
+
+                            # Verify all pods are running (not just ready)
+                            BACKEND_PODS=$(kubectl get pods -n ${KUBE_NAMESPACE} \
+                                -l app=iwms-backend \
+                                --field-selector=status.phase=Running \
+                                --no-headers | wc -l)
+                            echo "Running backend pods: $BACKEND_PODS"
+                            [ "$BACKEND_PODS" -ge "2" ] || (echo "❌ Insufficient running pods" && exit 1)
+
+                            # Health check endpoints
+                            sleep 15
+                            kubectl run smoke-test-${BUILD_NUMBER} \
+                                --image=curlimages/curl:8.5.0 \
+                                --restart=Never \
+                                --rm \
+                                -it \
+                                -n ${KUBE_NAMESPACE} \
+                                -- curl -sf http://iwms-backend-svc:8080/actuator/health \
+                                | jq -e '.status == "UP"'
+
+                            echo "✅ Smoke tests passed"
+                        '''
+                    }
+                }
+            }
+        }
+
+    } // end stages
+
+    post {
+        always {
+            container('docker') {
+                sh 'docker system prune -f || true'
+            }
+            cleanWs(cleanWhenNotBuilt: false,
+                    deleteDirs: true,
+                    disableDeferredWipeout: true,
+                    notFailBuild: true)
+        }
+
+        success {
+            script {
+                notifySlack(
+                    channel: env.SLACK_CHANNEL,
+                    credentialsId: env.SLACK_CREDENTIAL,
+                    color: 'good',
+                    message: """\
+✅ *IWMS Deployed Successfully!*
+• Build: `#${BUILD_NUMBER}`
+• Branch: `${BRANCH_NAME}`
+• Image Tag: `${IMAGE_TAG}`
+• Environment: `${DEPLOY_ENV}`
+• Duration: ${currentBuild.durationString}
+• <${BUILD_URL}|View Build>""".stripIndent()
+                )
+            }
+        }
+
+        failure {
+            script {
+                notifySlack(
+                    channel: env.SLACK_CHANNEL,
+                    credentialsId: env.SLACK_CREDENTIAL,
+                    color: 'danger',
+                    message: """\
+❌ *IWMS Deployment FAILED*
+• Build: `#${BUILD_NUMBER}`
+• Branch: `${BRANCH_NAME}`
+• Stage: `${env.STAGE_NAME}`
+• <${BUILD_URL}console|View Logs>
+*Auto-rollback triggered*""".stripIndent()
+                )
+
+                // Auto-rollback on deploy failure
+                if (env.BRANCH_NAME == 'main') {
+                    container('kubectl') {
+                        withCredentials([[
+                            $class: 'AmazonWebServicesCredentialsBinding',
+                            credentialsId: 'aws-credentials',
+                            accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                            secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                        ]]) {
+                            sh '''
+                                aws eks update-kubeconfig \
+                                    --region ${AWS_REGION} \
+                                    --name ${EKS_CLUSTER_NAME}
+
+                                echo "🔁 Rolling back deployments..."
+                                kubectl rollout undo deployment/iwms-backend \
+                                    -n ${KUBE_NAMESPACE} || true
+                                kubectl rollout undo deployment/iwms-frontend \
+                                    -n ${KUBE_NAMESPACE} || true
+
+                                kubectl rollout status deployment/iwms-backend \
+                                    -n ${KUBE_NAMESPACE} --timeout=120s || true
+
+                                echo "Rollback complete. Verify at https://yourdomain.com"
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+
+        unstable {
+            notifySlack(
+                channel: env.SLACK_CHANNEL,
+                credentialsId: env.SLACK_CREDENTIAL,
+                color: 'warning',
+                message: "⚠️ IWMS build `#${BUILD_NUMBER}` is UNSTABLE — test failures detected. <${BUILD_URL}|View>"
+            )
+        }
+    }
+}

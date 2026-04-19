@@ -1,0 +1,82 @@
+---
+- name: Add Jenkins GPG key
+  apt_key:
+    url: https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key
+    state: present
+
+- name: Add Jenkins apt repository
+  apt_repository:
+    repo: "deb https://pkg.jenkins.io/debian-stable binary/"
+    state: present
+    filename: jenkins
+
+- name: Install Jenkins
+  apt:
+    name: "jenkins={{ jenkins_version }}*"
+    state: present
+    update_cache: yes
+  notify: Start Jenkins
+
+- name: Create Jenkins override directory
+  file:
+    path: /etc/systemd/system/jenkins.service.d
+    state: directory
+    mode: '0755'
+
+- name: Configure Jenkins JVM options
+  copy:
+    dest: /etc/systemd/system/jenkins.service.d/override.conf
+    content: |
+      [Service]
+      Environment="JAVA_OPTS=-Xmx2g -Xms512m -XX:+UseG1GC \
+        -Djenkins.install.runSetupWizard=false \
+        -Dhudson.security.csrf.GlobalCrumbIssuerConfiguration.DISABLE_CSRF_PROTECTION=false"
+      Environment="JENKINS_PORT={{ jenkins_port }}"
+    mode: '0644'
+  notify:
+    - Reload systemd
+    - Restart Jenkins
+
+- name: Flush handlers before plugin installation
+  meta: flush_handlers
+
+- name: Wait for Jenkins to be fully started
+  uri:
+    url: "http://localhost:{{ jenkins_port }}/api/json"
+    user: admin
+    password: "{{ jenkins_admin_password }}"
+    force_basic_auth: yes
+    status_code: 200
+  register: result
+  until: result.status == 200
+  retries: 12
+  delay: 10
+
+- name: Install Jenkins plugins
+  community.general.jenkins_plugin:
+    name: "{{ item }}"
+    url: "http://localhost:{{ jenkins_port }}"
+    url_username: admin
+    url_password: "{{ jenkins_admin_password }}"
+    state: present
+    with_dependencies: yes
+    timeout: 120
+  loop: "{{ jenkins_plugins }}"
+  notify: Restart Jenkins
+
+- name: Configure Jenkins global security (disable anonymous access)
+  template:
+    src: jenkins-config.xml.j2
+    dest: "{{ jenkins_home }}/config.xml"
+    owner: jenkins
+    group: jenkins
+    mode: '0644'
+  notify: Restart Jenkins
+
+- name: Create Jenkins credentials file for AWS
+  template:
+    src: aws-credentials.xml.j2
+    dest: "{{ jenkins_home }}/credentials.xml"
+    owner: jenkins
+    group: jenkins
+    mode: '0600'

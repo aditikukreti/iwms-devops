@@ -1,0 +1,72 @@
+---
+- name: Download kubectl binary
+  get_url:
+    url: "https://dl.k8s.io/release/v{{ kubectl_version }}/bin/linux/amd64/kubectl"
+    dest: /usr/local/bin/kubectl
+    mode: '0755'
+    checksum: "sha256:https://dl.k8s.io/release/v{{ kubectl_version }}/bin/linux/amd64/kubectl.sha256"
+
+- name: Verify kubectl
+  command: kubectl version --client --short
+  changed_when: false
+  register: kubectl_out
+
+- name: Download Helm installer
+  get_url:
+    url: "https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3"
+    dest: /tmp/get-helm.sh
+    mode: '0755'
+
+- name: Install Helm {{ helm_version }}
+  command: /tmp/get-helm.sh --version "v{{ helm_version }}"
+  args:
+    creates: /usr/local/bin/helm
+
+- name: Install AWS CLI v2
+  block:
+    - name: Download AWS CLI installer
+      get_url:
+        url: https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+        dest: /tmp/awscliv2.zip
+
+    - name: Unzip AWS CLI
+      unarchive:
+        src: /tmp/awscliv2.zip
+        dest: /tmp/
+        remote_src: yes
+
+    - name: Run AWS CLI installer
+      command: /tmp/aws/install --update
+      args:
+        creates: /usr/local/bin/aws
+
+- name: Verify AWS CLI
+  command: aws --version
+  changed_when: false
+
+- name: Install eksctl
+  block:
+    - name: Download eksctl
+      get_url:
+        url: "https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_Linux_amd64.tar.gz"
+        dest: /tmp/eksctl.tar.gz
+
+    - name: Extract eksctl
+      unarchive:
+        src: /tmp/eksctl.tar.gz
+        dest: /usr/local/bin/
+        remote_src: yes
+        mode: '0755'
+
+- name: Add Helm repositories
+  kubernetes.core.helm_repository:
+    name: "{{ item.name }}"
+    repo_url: "{{ item.url }}"
+  loop:
+    - { name: stable,                url: "https://charts.helm.sh/stable" }
+    - { name: prometheus-community,  url: "https://prometheus-community.github.io/helm-charts" }
+    - { name: grafana,               url: "https://grafana.github.io/helm-charts" }
+    - { name: ingress-nginx,         url: "https://kubernetes.github.io/ingress-nginx" }
+    - { name: cert-manager,          url: "https://charts.jetstack.io" }
+    - { name: aws-eks,               url: "https://aws.github.io/eks-charts" }
+  become: no

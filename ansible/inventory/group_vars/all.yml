@@ -1,0 +1,37 @@
+---
+project: iwms
+aws_region: us-east-1
+domain: yourdomain.com
+
+# Java
+java_version: "17"
+java_package: "openjdk-17-jdk"
+
+# Docker
+docker_version: "25.0"
+docker_compose_version: "2.24.5"
+
+# Jenkins
+jenkins_version: "2.452"
+jenkins_port: 8080
+jenkins_home: /var/lib/jenkins
+jenkins_plugins:
+  - git
+  - docker-workflow
+  - kubernetes
+  - pipeline-aws
+  - blueocean
+  - prometheus
+  - credentials-binding
+  - sonarqube-scanner
+  - slack
+  - build-timestamp
+  - ansicolor
+
+# kubectl
+kubectl_version: "1.29.0"
+helm_version: "3.14.0"
+
+# Monitoring
+prometheus_retention: "30d"
+grafana_port: 3000

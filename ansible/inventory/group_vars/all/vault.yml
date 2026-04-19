@@ -1,0 +1,7 @@
+# Encrypted with: ansible-vault encrypt vault.yml
+---
+vault_db_password: "YourSecureDatabasePassword!"
+vault_jwt_secret: "YourSecureJwtSecretKeyAtLeast256BitsLong"
+vault_grafana_admin_password: "YourGrafanaAdminPass"
+vault_slack_webhook: "https://hooks.slack.com/services/XXX/YYY/ZZZ"
+vault_jenkins_admin_password: "YourJenkinsAdminPassword"

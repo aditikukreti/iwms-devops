@@ -1,0 +1,147 @@
+---
+# Called from Jenkins with: -e "backend_image=... frontend_image=... deploy_env=..."
+- name: Rolling Deploy IWMS to Kubernetes
+  hosts: localhost
+  connection: local
+  gather_facts: no
+
+  vars:
+    kube_namespace: iwms
+    rollout_timeout: 300s
+    health_check_retries: 12
+    health_check_delay: 15
+
+  pre_tasks:
+    - name: Validate required variables
+      assert:
+        that:
+          - backend_image is defined
+          - frontend_image is defined
+          - deploy_env is defined
+        fail_msg: "backend_image, frontend_image and deploy_env must all be set"
+
+    - name: Update kubeconfig
+      command: >
+        aws eks update-kubeconfig
+        --region {{ aws_region }}
+        --name iwms-cluster-{{ deploy_env }}
+      changed_when: false
+
+    - name: Record pre-deploy backend revision
+      command: >
+        kubectl rollout history deployment/iwms-backend
+        -n {{ kube_namespace }} --revision=0
+      register: pre_deploy_revision
+      changed_when: false
+
+  tasks:
+    # ── Deploy Backend ─────────────────────────────────────────────────
+    - name: Update backend image tag
+      kubernetes.core.k8s:
+        definition:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: iwms-backend
+            namespace: "{{ kube_namespace }}"
+            annotations:
+              deployment.kubernetes.io/revision: "{{ build_number }}"
+              iwms.io/image-tag: "{{ image_tag }}"
+              iwms.io/deployed-by: jenkins
+              iwms.io/deployed-at: "{{ ansible_date_time.iso8601 }}"
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: backend
+                    image: "{{ backend_image }}"
+        state: present
+
+    - name: Wait for backend rollout
+      command: >
+        kubectl rollout status deployment/iwms-backend
+        -n {{ kube_namespace }} --timeout={{ rollout_timeout }}
+      register: backend_rollout
+      failed_when: backend_rollout.rc != 0
+
+    - name: Verify backend health post-deploy
+      uri:
+        url: "http://iwms-backend-svc.{{ kube_namespace }}.svc.cluster.local:8080/actuator/health"
+        status_code: 200
+        timeout: 10
+      register: backend_health
+      retries: "{{ health_check_retries }}"
+      delay: "{{ health_check_delay }}"
+      until: backend_health.status == 200
+      ignore_errors: yes
+
+    - name: Fail if backend is unhealthy after deploy
+      fail:
+        msg: "Backend health check failed after deploy — triggering rollback"
+      when: backend_health.failed
+
+    # ── Deploy Frontend (only after backend passes) ────────────────────
+    - name: Update frontend image tag
+      kubernetes.core.k8s:
+        definition:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: iwms-frontend
+            namespace: "{{ kube_namespace }}"
+            annotations:
+              iwms.io/image-tag: "{{ image_tag }}"
+              iwms.io/deployed-at: "{{ ansible_date_time.iso8601 }}"
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: frontend
+                    image: "{{ frontend_image }}"
+        state: present
+
+    - name: Wait for frontend rollout
+      command: >
+        kubectl rollout status deployment/iwms-frontend
+        -n {{ kube_namespace }} --timeout={{ rollout_timeout }}
+      register: frontend_rollout
+      failed_when: frontend_rollout.rc != 0
+
+  post_tasks:
+    - name: Print deployed pod status
+      command: kubectl get pods -n {{ kube_namespace }} -o wide
+      changed_when: false
+      register: pod_status
+
+    - name: Display pod status
+      debug:
+        msg: "{{ pod_status.stdout_lines }}"
+
+    - name: Record deployment in annotation
+      command: >
+        kubectl annotate deployment/iwms-backend
+        -n {{ kube_namespace }}
+        --overwrite
+        iwms.io/last-successful-tag="{{ image_tag }}"
+      changed_when: true
+
+  rescue:
+    - name: "🔁 RESCUE: Rolling back backend"
+      command: >
+        kubectl rollout undo deployment/iwms-backend
+        -n {{ kube_namespace }}
+
+    - name: "🔁 RESCUE: Rolling back frontend"
+      command: >
+        kubectl rollout undo deployment/iwms-frontend
+        -n {{ kube_namespace }}
+
+    - name: Wait for rollback stabilization
+      command: >
+        kubectl rollout status deployment/iwms-backend
+        -n {{ kube_namespace }} --timeout=120s
+      ignore_errors: yes
+
+    - name: Fail the play after rollback
+      fail:
+        msg: "Deployment failed and was rolled back to previous version"

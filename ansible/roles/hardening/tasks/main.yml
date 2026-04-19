@@ -1,0 +1,97 @@
+---
+- name: Set system-wide security limits
+  copy:
+    dest: /etc/security/limits.d/99-iwms.conf
+    content: |
+      * soft nofile 65536
+      * hard nofile 65536
+      * soft nproc  32768
+      * hard nproc  32768
+    mode: '0644'
+
+- name: Configure sysctl for performance & security
+  sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    sysctl_set: yes
+    state: present
+    reload: yes
+  loop:
+    - { name: "net.ipv4.tcp_fin_timeout",          value: "15" }
+    - { name: "net.core.somaxconn",                value: "65536" }
+    - { name: "vm.swappiness",                     value: "10" }
+    - { name: "net.ipv4.conf.all.accept_redirects", value: "0" }
+    - { name: "net.ipv4.conf.all.send_redirects",   value: "0" }
+    - { name: "net.ipv4.icmp_echo_ignore_broadcasts", value: "1" }
+    - { name: "kernel.dmesg_restrict",             value: "1" }
+
+- name: Disable unused kernel modules
+  copy:
+    dest: /etc/modprobe.d/blacklist-iwms.conf
+    content: |
+      install cramfs /bin/true
+      install freevxfs /bin/true
+      install jffs2 /bin/true
+      install hfs /bin/true
+      install hfsplus /bin/true
+      install squashfs /bin/true
+      install udf /bin/true
+    mode: '0644'
+
+- name: Configure SSH hardening
+  lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    state: present
+  loop:
+    - { regexp: "^PermitRootLogin",       line: "PermitRootLogin no" }
+    - { regexp: "^PasswordAuthentication", line: "PasswordAuthentication no" }
+    - { regexp: "^X11Forwarding",         line: "X11Forwarding no" }
+    - { regexp: "^MaxAuthTries",          line: "MaxAuthTries 3" }
+    - { regexp: "^ClientAliveInterval",   line: "ClientAliveInterval 300" }
+    - { regexp: "^ClientAliveCountMax",   line: "ClientAliveCountMax 2" }
+    - { regexp: "^AllowTcpForwarding",    line: "AllowTcpForwarding no" }
+  notify: Restart SSH
+
+- name: Configure UFW firewall
+  community.general.ufw:
+    state: enabled
+    policy: deny
+
+- name: Allow SSH through UFW
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+
+- name: Allow Jenkins port through UFW
+  community.general.ufw:
+    rule: allow
+    port: "{{ jenkins_port }}"
+    proto: tcp
+  when: "'jenkins_server' in group_names"
+
+- name: Install and configure fail2ban
+  block:
+    - apt:
+        name: fail2ban
+        state: present
+    - copy:
+        dest: /etc/fail2ban/jail.local
+        content: |
+          [DEFAULT]
+          maxretry = 5
+          bantime  = 3600
+          findtime = 600
+
+          [sshd]
+          enabled = true
+          port    = ssh
+          filter  = sshd
+          logpath = /var/log/auth.log
+          maxretry = 3
+    - systemd:
+        name: fail2ban
+        enabled: yes
+        state: started

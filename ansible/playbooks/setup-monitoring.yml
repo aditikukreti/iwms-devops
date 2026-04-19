@@ -1,0 +1,176 @@
+---
+- name: Deploy Full Observability Stack to Kubernetes
+  hosts: localhost
+  connection: local
+  gather_facts: no
+  vars:
+    grafana_admin_password: "{{ vault_grafana_admin_password }}"
+    monitoring_namespace: monitoring
+
+  tasks:
+    - name: Ensure monitoring namespace exists
+      kubernetes.core.k8s:
+        name: "{{ monitoring_namespace }}"
+        api_version: v1
+        kind: Namespace
+        state: present
+
+    - name: Update Helm repos
+      command: helm repo update
+      changed_when: false
+
+    # ── kube-prometheus-stack (Prometheus + Grafana + Alertmanager) ───
+    - name: Deploy kube-prometheus-stack
+      kubernetes.core.helm:
+        name: monitoring
+        chart_ref: prometheus-community/kube-prometheus-stack
+        release_namespace: "{{ monitoring_namespace }}"
+        create_namespace: true
+        wait: true
+        timeout: "600s"
+        values:
+          grafana:
+            adminPassword: "{{ grafana_admin_password }}"
+            persistence:
+              enabled: true
+              size: 5Gi
+            ingress:
+              enabled: true
+              ingressClassName: alb
+              hosts:
+                - "grafana.{{ domain }}"
+              annotations:
+                alb.ingress.kubernetes.io/scheme: internet-facing
+            dashboardProviders:
+              dashboardproviders.yaml:
+                apiVersion: 1
+                providers:
+                  - name: default
+                    folder: IWMS
+                    type: file
+                    options:
+                      path: /var/lib/grafana/dashboards/default
+            dashboards:
+              default:
+                jvm-micrometer:
+                  gnetId: 4701
+                  revision: 8
+                  datasource: Prometheus
+                kubernetes-cluster:
+                  gnetId: 6417
+                  revision: 1
+                  datasource: Prometheus
+                mysql:
+                  gnetId: 7362
+                  revision: 5
+                  datasource: Prometheus
+          prometheus:
+            prometheusSpec:
+              retention: "{{ prometheus_retention }}"
+              retentionSize: "20GB"
+              storageSpec:
+                volumeClaimTemplate:
+                  spec:
+                    storageClassName: gp2
+                    accessModes: [ReadWriteOnce]
+                    resources:
+                      requests:
+                        storage: 25Gi
+              resources:
+                requests:
+                  memory: 512Mi
+                  cpu: 250m
+                limits:
+                  memory: 2Gi
+                  cpu: 1000m
+              additionalScrapeConfigs:
+                - job_name: iwms-backend
+                  metrics_path: /actuator/prometheus
+                  static_configs:
+                    - targets:
+                        - iwms-backend-svc.iwms:8080
+                - job_name: mysql-exporter
+                  static_configs:
+                    - targets:
+                        - mysql-exporter.iwms:9104
+          alertmanager:
+            alertmanagerSpec:
+              storage:
+                volumeClaimTemplate:
+                  spec:
+                    storageClassName: gp2
+                    resources:
+                      requests:
+                        storage: 5Gi
+            config:
+              global:
+                resolve_timeout: 5m
+                slack_api_url: "{{ vault_slack_webhook }}"
+              route:
+                group_by: [alertname, namespace]
+                group_wait: 30s
+                group_interval: 5m
+                repeat_interval: 12h
+                receiver: slack-notifications
+                routes:
+                  - match:
+                      severity: critical
+                    receiver: slack-critical
+                    continue: true
+              receivers:
+                - name: slack-notifications
+                  slack_configs:
+                    - channel: "#alerts"
+                      title: "{{ '{{ .GroupLabels.alertname }}' }}"
+                      text: "{{ '{{ range .Alerts }}{{ .Annotations.description }}\n{{ end }}' }}"
+                - name: slack-critical
+                  slack_configs:
+                    - channel: "#alerts-critical"
+                      send_resolved: true
+
+    # ── Loki for log aggregation ──────────────────────────────────────
+    - name: Deploy Loki stack
+      kubernetes.core.helm:
+        name: loki
+        chart_ref: grafana/loki-stack
+        release_namespace: "{{ monitoring_namespace }}"
+        wait: true
+        timeout: "300s"
+        values:
+          promtail:
+            enabled: true
+          loki:
+            persistence:
+              enabled: true
+              size: 10Gi
+
+    # ── MySQL Exporter ─────────────────────────────────────────────────
+    - name: Deploy MySQL Prometheus exporter
+      kubernetes.core.helm:
+        name: mysql-exporter
+        chart_ref: prometheus-community/prometheus-mysql-exporter
+        release_namespace: iwms
+        values:
+          mysql:
+            host: "{{ rds_endpoint }}"
+            port: 3306
+            user: exporter
+            pass: "{{ vault_db_password }}"
+
+    - name: Verify Grafana is reachable
+      uri:
+        url: "http://grafana.{{ domain }}/api/health"
+        status_code: 200
+        timeout: 30
+      register: grafana_health
+      retries: 10
+      delay: 15
+      until: grafana_health.status == 200
+      ignore_errors: yes
+
+    - name: Report monitoring status
+      debug:
+        msg: |
+          ✅ Monitoring stack deployed!
+          Grafana: https://grafana.{{ domain }}
+          Prometheus: accessible via kubectl port-forward

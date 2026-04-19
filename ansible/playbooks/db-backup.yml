@@ -1,0 +1,58 @@
+---
+# Usage: ansible-playbook playbooks/db-backup.yml -e "backup_env=prod"
+- name: Manual Database Backup to S3
+  hosts: localhost
+  connection: local
+  gather_facts: no
+  vars:
+    backup_env: "{{ backup_env | default('prod') }}"
+    s3_backup_bucket: "iwms-db-backups-{{ backup_env }}"
+    timestamp: "{{ lookup('pipe', 'date +%Y%m%d-%H%M%S') }}"
+    backup_filename: "iwms-{{ backup_env }}-{{ timestamp }}.sql.gz"
+
+  tasks:
+    - name: Run mysqldump via Kubernetes job
+      kubernetes.core.k8s:
+        definition:
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: "db-backup-{{ timestamp }}"
+            namespace: iwms
+          spec:
+            ttlSecondsAfterFinished: 3600
+            template:
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: mysqldump
+                    image: mysql:8.0
+                    command:
+                      - /bin/sh
+                      - -c
+                      - |
+                        mysqldump -h $DB_HOST -u $DB_USER -p$DB_PASSWORD \
+                          --single-transaction --routines --triggers \
+                          $DB_NAME | gzip | \
+                        aws s3 cp - s3://{{ s3_backup_bucket }}/{{ backup_filename }}
+                    envFrom:
+                      - configMapRef:
+                          name: iwms-config
+                      - secretRef:
+                          name: iwms-secrets
+        state: present
+
+    - name: Wait for backup job to complete
+      kubernetes.core.k8s_info:
+        kind: Job
+        name: "db-backup-{{ timestamp }}"
+        namespace: iwms
+        wait: yes
+        wait_condition:
+          type: Complete
+          status: "True"
+        wait_timeout: 600
+
+    - name: Report backup success
+      debug:
+        msg: "✅ Backup saved to s3://{{ s3_backup_bucket }}/{{ backup_filename }}"

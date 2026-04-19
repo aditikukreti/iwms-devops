@@ -1,0 +1,22 @@
+timeout: 10m0s
+severity:
+  - HIGH
+  - CRITICAL
+
+vulnerability:
+  type:
+    - os
+    - library
+  ignore-unfixed: false
+
+misconfiguration: {}
+
+secret:
+  config: trivy-secret.yaml
+
+# Ignore specific CVEs with justification
+ignore-policy: trivy-ignore-policy.rego
+
+output: table
+format: table
+exit-code: 0        # Don't fail CI on HIGH — only CRITICAL fails

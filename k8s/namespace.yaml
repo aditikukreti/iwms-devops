@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: iwms
+  labels:
+    app: inventory-wms
+    environment: production

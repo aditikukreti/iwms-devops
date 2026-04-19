@@ -1,0 +1,10 @@
+environment         = "prod"
+aws_region          = "us-east-1"
+vpc_cidr            = "10.0.0.0/16"
+node_instance_types = ["t3.medium", "t3.large"]
+node_min            = 3
+node_max            = 12
+node_desired        = 4
+db_instance_class   = "db.r6g.large"
+db_storage_gb       = 100
+enable_waf          = true

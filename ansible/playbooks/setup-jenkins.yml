@@ -1,0 +1,49 @@
+---
+- name: Provision Jenkins CI/CD Server
+  hosts: jenkins_server
+  become: yes
+  vars:
+    jenkins_admin_password: "{{ vault_jenkins_admin_password }}"
+
+  pre_tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install prerequisite packages
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+          - unzip
+          - git
+          - jq
+          - python3-pip
+        state: present
+
+  roles:
+    - role: common
+    - role: hardening
+    - role: docker
+    - role: jenkins
+    - role: kubectl
+    - role: node-exporter
+
+  post_tasks:
+    - name: Verify Jenkins is accessible
+      uri:
+        url: "http://localhost:{{ jenkins_port }}/login"
+        status_code: 200
+        timeout: 30
+      register: jenkins_check
+      retries: 5
+      delay: 10
+      until: jenkins_check.status == 200
+
+    - name: Print Jenkins initial admin password path
+      debug:
+        msg: "Jenkins ready at http://{{ ansible_host }}:{{ jenkins_port }}"
